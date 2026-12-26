@@ -1,0 +1,60 @@
+# Publica una versión del launcher cuando llega una rama publicar/… con sus archivos en partes.
+# Sólo sigue si canal.json está firmado con la clave de Eldoria y no retrocede respecto a lo publicado.
+name: Publicar
+on:
+  push:
+    branches: ['publicar/**']
+permissions:
+  contents: write
+concurrency:
+  group: publicar
+  cancel-in-progress: false
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Unir y comprobar
+        run: |
+          set -euo pipefail
+          if gh release view --json tagName --jq .tagName > anterior.txt 2>/dev/null; then
+            gh release download "$(cat anterior.txt)" --pattern canal.json --dir anterior
+          fi
+          python3 herramientas/montar.py partes salida --anterior anterior/canal.json
+      - name: Publicar
+        run: |
+          set -euo pipefail
+          etiqueta=$(python3 -c "import json;print(json.load(open('partes/partes.json'))['etiqueta'])")
+          titulo=$(python3 -c "import json;print(json.load(open('partes/partes.json'))['titulo'])")
+          borrador=$(python3 -c "import json;print(int(json.load(open('partes/partes.json'))['borrador']))")
+          minutos=$(python3 -c "import json;print(json.load(open('partes/partes.json')).get('minutos',0))")
+          if [ "$minutos" -gt 0 ]; then echo "ENSAYO=$etiqueta" >> "$GITHUB_ENV"; fi
+          # Se sube entera como borrador. Nadie ve nada hasta el último paso.
+          gh release create "$etiqueta" --draft --target "${{ github.event.repository.default_branch }}" --title "$titulo" --notes-file partes/NOTAS.md salida/*
+          test "$(gh release view "$etiqueta" --json assets --jq '.assets|length')" = "$(ls salida | wc -l)"
+          if [ "$borrador" = 1 ]; then
+            gh release delete "$etiqueta" --yes
+            echo "Ensayo correcto. El borrador se ha borrado."
+          else
+            gh release edit "$etiqueta" --draft=false --latest
+            curl -sSfL "https://github.com/$GH_REPO/releases/latest/download/canal.json" -o publicado.json
+            cmp publicado.json salida/canal.json
+            if [ "$minutos" -gt 0 ]; then
+              echo "Ensayo visible durante $minutos minutos."
+              sleep $((minutos * 60))
+            fi
+          fi
+      - name: Retirar el ensayo
+        if: always() && env.ENSAYO != ''
+        run: |
+          gh release delete "$ENSAYO" --yes --cleanup-tag
+          test "$(gh release list --json tagName --jq "[.[]|select(.tagName==\"$ENSAYO\")]|length")" = 0
+      - name: Borrar la rama de subida
+        if: always()
+        run: gh api -X DELETE "repos/$GH_REPO/git/refs/heads/${GITHUB_REF_NAME}"
